@@ -45,7 +45,7 @@ int main (void)
         //进入my_shell死循环
         
         //打印提示符
-        printf("\nmsh>");
+        printf("\nmsh> ");
         fflush(stdout);
 
         //读取用户输入
@@ -160,21 +160,6 @@ void analysis_input(char *args[], pipeline_t *pipeline, command_t *head)
 
         //截止一条命令
 
-        if (strcmp(args[read], "|") == 0) {
-
-            if (log_cmd.args[0] == NULL) {
-                perror("读取到空命令");
-                return;
-            }
-            log_cmd.args[write] = NULL;
-            pipeline->cmd_ptr[pipeline->cmd_count] = add_command(log_cmd, head);
-            pipeline->cmd_count++;
-            read++;
-            log_cmd = (command_t){0};
-
-            continue;
-        }
-
         if (args[read] == NULL) {
 
             if (log_cmd.args[0] == NULL) {
@@ -187,6 +172,22 @@ void analysis_input(char *args[], pipeline_t *pipeline, command_t *head)
 
             return;
         }
+
+        if (strcmp(args[read], "|") == 0) {
+
+            if (log_cmd.args[0] == NULL) {
+                perror("读取到空命令");
+                return;
+            }
+            log_cmd.args[write] = NULL;
+            pipeline->cmd_ptr[pipeline->cmd_count] = add_command(log_cmd, head);
+            pipeline->cmd_count++;
+            read++;
+            write = 0;
+            log_cmd = (command_t){0};
+
+            continue;
+        }        
 
         //处理一个命令到log_cmd
 
@@ -266,9 +267,13 @@ void deal_fd(command_t *command)
         if (command->append_mode) {
             flags |= O_APPEND;
         } else {
-            flags |= O_APPEND;
+            flags |= O_TRUNC;
         }
         int fd = open(command->file_out, flags, 0644);
+        if (fd < 0) {
+            perror("open error");
+            exit(1);
+        }
         dup2(fd, STDOUT_FILENO);
         close(fd);
     }
@@ -276,6 +281,10 @@ void deal_fd(command_t *command)
     //      2>
     if (command->file_err != NULL) {
         int fd = open(command->file_err, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) {
+            perror("open error");
+            exit(1);
+        }
         dup2(fd, STDERR_FILENO);
         close(fd);
     }
@@ -283,33 +292,50 @@ void deal_fd(command_t *command)
 command_t *add_command(command_t cmd_data, command_t *head)
 {
     //新建节点，分配内存
-    command_t *new_cmd = malloc(sizeof(command_t));
-    if (new_cmd = NULL) {
+    command_t *new_cmd = calloc(1,sizeof(command_t));
+    if (new_cmd == NULL) {
         perror("false in malloc, at make new node");
         return NULL;
     }
 
     //拷贝数据
     int cnt = 0;
-    while (cmd_data.args[cnt] != NULL) {
+    while (cmd_data.args[cnt] != NULL && cnt < MAX_ARGS) {
         new_cmd->args[cnt] = strdup(cmd_data.args[cnt]);
+        if (!new_cmd->args[cnt]) {
+            perror("false in malloc, at add_command");
+            return NULL;
+        }
         cnt++;
     }
+    new_cmd->args[cnt] = NULL;
 
     if (cmd_data.file_in != NULL) {
         new_cmd->file_in = strdup(cmd_data.file_in);
+        if (!new_cmd->file_in) {
+            perror("false in malloc, at add_command");
+            return NULL;
+        }
     } else {
         new_cmd->file_in = NULL;
     }
 
     if (cmd_data.file_out != NULL) {
         new_cmd->file_out = strdup(cmd_data.file_out);
+        if (!new_cmd->file_out) {
+            perror("false in malloc, at add_command");
+            return NULL;
+        }
     } else {
         new_cmd->file_out = NULL;
     }
 
     if (cmd_data.file_err != NULL) {
         new_cmd->file_err = strdup(cmd_data.file_err);
+        if (!new_cmd->file_err) {
+            perror("false in malloc, at add_command");
+            return NULL;
+        }
     } else {
         new_cmd->file_err = NULL;
     }
@@ -319,7 +345,7 @@ command_t *add_command(command_t cmd_data, command_t *head)
     new_cmd->next = NULL;
 
     //连接到尾部
-    if (head = NULL) {
+    if (head == NULL) {
         head = new_cmd;
         return new_cmd;
     }
@@ -403,5 +429,64 @@ void execute_one_command(command_t *info)
 }
 void execute_two_command(pipeline_t *info)
 {
+    int pipefd[2];
 
+    if (pipe(pipefd) == -1) {
+        perror("false in pipe");
+        return;
+    }
+
+    int child1_status;
+    pid_t cpid1 = fork();
+    if (cpid1 == -1) {
+        perror("false in fork1");
+        return;
+    }
+
+    if (cpid1 == 0) {
+        //子进程1内容
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+
+        deal_fd(info->cmd_ptr[0]);
+
+        int is_execvp1 = execvp(info->cmd_ptr[0]->args[0], info->cmd_ptr[0]->args);
+
+        if (is_execvp1 == -1) {
+            perror("false in execvp left cmd");
+            exit(1);
+        }
+    }
+
+    int child2_status;
+    pid_t cpid2 = fork();
+    if (cpid2 == -1) {
+        perror("false in fork2");
+        return;
+    }
+
+    if (cpid2 == 0) {
+        //子进程2内容
+        close(pipefd[1]);
+        dup2(pipefd[0], STDIN_FILENO);
+
+        deal_fd(info->cmd_ptr[1]);
+
+        int is_execvp2 = execvp(info->cmd_ptr[1]->args[0], info->cmd_ptr[1]->args);
+
+        if (is_execvp2 == -1) {
+            perror("false in execvp right cmd");
+            exit(1);
+        }
+    }
+
+    close(pipefd[0]);
+    close(pipefd[1]);
+    pid_t ret1 = waitpid(cpid1, &child1_status, 0);
+    pid_t ret2 = waitpid(cpid2, &child2_status, 0);
+
+    if (ret1 == -1 || ret2 == -1) {
+        perror("false in wait child");
+        return;
+    }
 }
